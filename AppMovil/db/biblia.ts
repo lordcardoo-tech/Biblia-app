@@ -50,6 +50,37 @@ export async function getVersiculos(
   );
 }
 
+/**
+ * Versículos de 1..N tramos de un mismo capítulo.
+ * La tabla se resuelve por la unión `BibliaVersion` (whitelist), nunca por
+ * texto que venga de la UI o de AsyncStorage.
+ */
+export async function getVersiculosPorTramos(
+  db: SQLiteDatabase,
+  libro: string,
+  capitulo: number,
+  tramos: [number, number][],
+  version: BibliaVersion = "pueblo",
+): Promise<Verse[]> {
+  if (tramos.length === 0) return [];
+
+  const table = BIBLE_TABLES[version];
+  const condiciones: string[] = [];
+  const params: (string | number)[] = [libro, capitulo];
+
+  for (const [inicio, fin] of tramos) {
+    condiciones.push("versiculo BETWEEN ? AND ?");
+    params.push(inicio, fin);
+  }
+
+  return db.getAllAsync<Verse>(
+    `SELECT id, libro, capitulo, versiculo, texto, testamento FROM ${table}
+     WHERE libro = ? AND capitulo = ? AND (${condiciones.join(" OR ")})
+     ORDER BY versiculo ASC`,
+    params,
+  );
+}
+
 export async function searchBiblia(
   db: SQLiteDatabase,
   termino: string,

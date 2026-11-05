@@ -10,14 +10,22 @@ import { useSQLiteContext } from "expo-sqlite";
 import { tabBarScrollY } from "@/utils/scroll-state";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator, ImageBackground, Modal, Share, StatusBar,
+  ActivityIndicator, BackHandler, ImageBackground, Modal, Share, StatusBar,
   StyleSheet, TextInput, TouchableOpacity, View,
 } from "react-native";
 import { FlashList } from "@shopify/flash-list";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { getLibros, getCapitulos, getVersiculos, searchBiblia, favoritoId, type BibliaVersion } from "@/db/db";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { getLibros, getCapitulos, getVersiculos, searchBiblia, type BibliaVersion } from "@/db/db";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { addFavorito, getFavoritos, isFavorito, removeFavorito, type Favorito } from "@/data/favoritos";
+import {
+  agruparConsecutivos,
+  favoritoQueCubre,
+  formatearReferencia,
+  getFavoritos,
+  guardarFavoritoBiblico,
+} from "@/data/favoritos";
+import { normalizarLibro } from "@/constants/libros";
 import { GRUPOS_BIBLIA } from "@/constants/bible-sections";
 import type { Book, Chapter, Verse } from "@/types";
 
@@ -37,6 +45,7 @@ const BIBLE_VERSION_LABELS: Record<BibliaVersion, string> = {
 
 export default function BibliaScreen() {
   const db = useSQLiteContext();
+  const params = useLocalSearchParams<{ libro?: string; capitulo?: string }>();
 
   const [version, setVersionState] = useState<BibliaVersion>("pueblo");
   const [nivel, setNivel] = useState<Nivel>("libros");
@@ -51,7 +60,11 @@ export default function BibliaScreen() {
   const [filtro, setFiltro] = useState<Filtro>("Todos");
   const [favs, setFavs] = useState<Set<number>>(new Set());
   const [favColors, setFavColors] = useState<Record<number, string>>({});
-  const [pickerVerse, setPickerVerse] = useState<Verse | null>(null);
+  const [modoSeleccion, setModoSeleccion] = useState(false);
+  const [seleccionados, setSeleccionados] = useState<Set<number>>(new Set());
+  const [colorSeleccion, setColorSeleccion] = useState("#E8C97A");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [aviso, setAviso] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<Verse[]>([]);
@@ -70,6 +83,42 @@ export default function BibliaScreen() {
     setVersionState(v);
     AsyncStorage.setItem(BIBLIA_VERSION_KEY, v).catch(() => {});
   }, []);
+
+  // Si la traducción se cambió desde Favoritos, al volver a esta pestaña
+  // se sincroniza la preferencia y se recarga el capítulo abierto.
+  useFocusEffect(
+    useCallback(() => {
+      let activo = true;
+
+      (async () => {
+        const guardada = await AsyncStorage.getItem(BIBLIA_VERSION_KEY);
+        if (!activo) return;
+        if (guardada !== "pueblo" && guardada !== "navarra") return;
+        if (guardada === version) return;
+
+        setVersionState(guardada);
+
+        if (nivel === "versiculos" && libroActual && capActual != null) {
+          const datos = await getVersiculos(
+            db,
+            libroActual.libro,
+            capActual,
+            guardada,
+          );
+          if (activo) setVersiculos(datos);
+        }
+      })().catch((e: unknown) => {
+        if (activo) {
+          console.warn(
+            '[biblia] sincronizar traducción error:',
+            e instanceof Error ? e.message : e,
+          );
+        }
+      });
+
+      return () => { activo = false; };
+    }, [version, nivel, libroActual, capActual, db]),
+  );
 
   const handleSearch = useCallback(async (q: string) => {
     if (!q.trim()) { setSearchResults([]); setSearchError(null); setSearching(false); return; }
@@ -112,43 +161,147 @@ export default function BibliaScreen() {
     finally { setLoading(false); }
   }, [db, version]);
 
+  // Deep link desde Favoritos: /biblia?libro=Lucas&capitulo=20
   useEffect(() => {
+    if (!params.libro || !params.capitulo) return;
+    const nombre = normalizarLibro(String(params.libro));
+    const cap = Number(params.capitulo);
+    if (!nombre || !Number.isInteger(cap) || cap < 1) return;
+
+    let cancelado = false;
+
     (async () => {
-      const all = await getFavoritos();
-      const s = new Set<number>();
-      const colors: Record<number, string> = {};
-      for (const v of versiculos) {
-        const f = all.find((x) => x.id === favoritoId(version, v.id));
-        if (f) { s.add(v.id); if (f.color) colors[v.id] = f.color; }
-      }
-      setFavs(s);
-      setFavColors(colors);
-    })();
-  }, [versiculos, version]);
+      const datos = await getVersiculos(db, nombre, cap, version);
+      if (cancelado) return;
 
-  const handleLongPress = useCallback(async (v: Verse) => {
-    const id = favoritoId(version, v.id);
-    const isFav = await isFavorito(id);
-    if (isFav) {
-      await removeFavorito(id);
-      setFavs((prev) => { const s = new Set(prev); s.delete(v.id); return s; });
-      setFavColors((prev) => { const n = { ...prev }; delete n[v.id]; return n; });
-    } else {
-      setPickerVerse(v);
-    }
-  }, [version]);
+      const encontrado = libros.find((l) => l.libro === nombre);
+      setLibroActual({
+        libro: nombre,
+        testamento:
+          (datos[0]?.testamento as "Antiguo" | "Nuevo" | undefined) ??
+          encontrado?.testamento ??
+          "Antiguo",
+      });
+      setCapActual(cap);
+      setVersiculos(datos);
+      setNivel("versiculos");
+      setError(null);
+      router.setParams({ libro: undefined, capitulo: undefined });
+    })().catch((e: unknown) => {
+      if (!cancelado) setError(e instanceof Error ? e.message : String(e));
+    });
 
-  const pickColor = useCallback(async (color: string) => {
-    if (!pickerVerse) return;
-    const v = pickerVerse;
-    const id = favoritoId(version, v.id);
+    return () => { cancelado = true; };
+  }, [params.libro, params.capitulo, libros, db, version]);
+
+  // Al enfocar la pestaña (o cambiar de capítulo/versión) se refrescan los
+  // corazones, para reflejar también los favoritos borrados desde Favoritos.
+  useFocusEffect(
+    useCallback(() => {
+      let activo = true;
+
+      (async () => {
+        const all = await getFavoritos();
+        if (!activo) return;
+
+        const libro = versiculos[0]?.libro;
+        const cap = versiculos[0]?.capitulo;
+        const s = new Set<number>();
+        const colors: Record<number, string> = {};
+
+        if (libro && cap != null) {
+          for (const v of versiculos) {
+            const f = favoritoQueCubre(all, libro, cap, v.versiculo);
+            if (f) {
+              s.add(v.id);
+              if (f.color) colors[v.id] = f.color;
+            }
+          }
+        }
+
+        setFavs(s);
+        setFavColors(colors);
+      })().catch((e: unknown) => {
+        console.warn('[biblia] favoritos error:', e instanceof Error ? e.message : e);
+      });
+
+      return () => { activo = false; };
+    }, [versiculos]),
+  );
+
+  const cancelarSeleccion = useCallback(() => {
+    setModoSeleccion(false);
+    setSeleccionados(new Set());
+  }, []);
+
+  // Botón atrás de Android: sale del modo selección, no de la pantalla.
+  useEffect(() => {
+    if (!modoSeleccion) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      cancelarSeleccion();
+      return true;
+    });
+    return () => sub.remove();
+  }, [modoSeleccion, cancelarSeleccion]);
+
+  const alternarSeleccion = useCallback((v: Verse) => {
+    setSeleccionados((prev) => {
+      const s = new Set(prev);
+      if (s.has(v.versiculo)) s.delete(v.versiculo);
+      else s.add(v.versiculo);
+      return s;
+    });
+  }, []);
+
+  const handleLongPress = useCallback((v: Verse) => {
+    if (modoSeleccion) { alternarSeleccion(v); return; }
+    setModoSeleccion(true);
+    setSeleccionados(new Set([v.versiculo]));
+    setColorSeleccion("#E8C97A");
+  }, [modoSeleccion, alternarSeleccion]);
+
+  const handlePress = useCallback((v: Verse) => {
+    if (modoSeleccion) alternarSeleccion(v);
+  }, [modoSeleccion, alternarSeleccion]);
+
+  const pickColor = useCallback((color: string) => {
+    setColorSeleccion(color);
+    setPickerOpen(false);
+  }, []);
+
+  const guardarSeleccion = useCallback(async () => {
+    const libro = versiculos[0]?.libro;
+    const cap = versiculos[0]?.capitulo;
+    if (!libro || cap == null || seleccionados.size === 0) return;
+
+    const elegidos = versiculos.filter((v) => seleccionados.has(v.versiculo));
+    const preview = elegidos.map((v) => v.texto).join(" ").slice(0, 160);
+
     try {
-      await addFavorito({ id, tipo: "biblia", referencia: `${v.libro} ${v.capitulo}:${v.versiculo}`, preview: v.texto.slice(0, 80), timestamp: Date.now(), color } as Favorito);
-      setFavs((prev) => new Set(prev).add(v.id));
-      setFavColors((prev) => ({ ...prev, [v.id]: color }));
-    } catch (e: unknown) { console.warn('[biblia] highlight error:', e instanceof Error ? e.message : e); }
-    setPickerVerse(null);
-  }, [pickerVerse, version]);
+      const guardado = await guardarFavoritoBiblico({
+        libro,
+        capitulo: cap,
+        versiculos: [...seleccionados],
+        preview,
+        color: colorSeleccion,
+      });
+      cancelarSeleccion();
+      // Refleja el guardado al instante, sin esperar otra lectura.
+      const ids = new Set(elegidos.map((v) => v.id));
+      setFavs((prev) => new Set([...prev, ...ids]));
+      setFavColors((prev) => {
+        const n = { ...prev };
+        for (const v of elegidos) n[v.id] = colorSeleccion;
+        return n;
+      });
+      if (guardado) {
+        setAviso(`Guardado: ${guardado.referencia}`);
+        setTimeout(() => setAviso(null), 2200);
+      }
+    } catch (e: unknown) {
+      console.warn('[biblia] guardar favorito error:', e instanceof Error ? e.message : e);
+    }
+  }, [versiculos, seleccionados, colorSeleccion, cancelarSeleccion]);
 
   const seleccionarLibro = (libro: Book) => {
     setLibroActual(libro); cargarCapitulos(libro.libro); setNivel("capitulos");
@@ -157,6 +310,7 @@ export default function BibliaScreen() {
     setCapActual(cap); cargarVersiculos(libroActual!.libro, cap); setNivel("versiculos");
   };
   const volver = () => {
+    if (modoSeleccion) { cancelarSeleccion(); return; }
     if (searchResults.length > 0 || searching || searchError) { clearSearch(); return; }
     if (nivel === "versiculos") { setNivel("capitulos"); setCapActual(null); }
     else if (nivel === "capitulos") { setNivel("libros"); setLibroActual(null); }
@@ -240,7 +394,6 @@ export default function BibliaScreen() {
             keyExtractor={(item) => String(item.id)}
             contentContainerStyle={s.list}
             showsVerticalScrollIndicator={false}
-            estimatedItemSize={80}
             ItemSeparatorComponent={() => <View style={{ height: 12 }} />}
             renderItem={({ item }) => (
               <TouchableOpacity style={s.resultRow} onPress={() => irAVersiculo(item)} activeOpacity={0.75}>
@@ -269,7 +422,6 @@ export default function BibliaScreen() {
           data={gruposFiltrados}
           keyExtractor={(item) => item.nombre}
           contentContainerStyle={s.gridContainer}
-          estimatedItemSize={250}
           showsVerticalScrollIndicator={false}
           onScroll={handleScroll} scrollEventThrottle={16}
           ListHeaderComponent={
@@ -344,7 +496,6 @@ export default function BibliaScreen() {
       {nivel === "capitulos" && (
         <FlashList data={capitulos} keyExtractor={(item) => String(item.capitulo)} numColumns={5}
           contentContainerStyle={s.capGrid} showsVerticalScrollIndicator={false}
-          estimatedItemSize={68}
           onScroll={handleScroll} scrollEventThrottle={16}
           renderItem={({ item }) => (
             <TouchableOpacity style={s.capCard} onPress={() => seleccionarCapitulo(item.capitulo)} activeOpacity={0.75}>
@@ -355,35 +506,90 @@ export default function BibliaScreen() {
       )}
 
       {nivel === "versiculos" && (
-        <FlashList data={versiculos} keyExtractor={(item) => String(item.id)} contentContainerStyle={s.list}
-          showsVerticalScrollIndicator={false} estimatedItemSize={50}
-          ItemSeparatorComponent={() => <View style={{ height: 12 }} />}
-          onScroll={handleScroll} scrollEventThrottle={16}
-          renderItem={({ item }) => {
-            const color = favColors[item.id];
-            return (
-              <TouchableOpacity style={[s.versRow, color ? { backgroundColor: color + '30' } : undefined]} onLongPress={() => handleLongPress(item)} activeOpacity={0.85} delayLongPress={400}>
-                <ThemedText style={s.versNum}>{item.versiculo}</ThemedText>
-                <ThemedText style={s.versTexto}>{item.texto}</ThemedText>
-                <TouchableOpacity onPress={() => Share.share({ message: `${item.libro} ${item.capitulo}:${item.versiculo}\n${item.texto}` })} style={s.shareBtn}>
-                  <ThemedText style={s.shareIcon}>↗</ThemedText>
+        <>
+          <FlashList
+            data={versiculos}
+            keyExtractor={(item) => String(item.id)}
+            contentContainerStyle={[s.list, modoSeleccion && s.listConBarra]}
+            showsVerticalScrollIndicator={false}
+            ItemSeparatorComponent={() => <View style={{ height: 12 }} />}
+            onScroll={handleScroll} scrollEventThrottle={16}
+            renderItem={({ item }) => {
+              const color = favColors[item.id];
+              const seleccionado = seleccionados.has(item.versiculo);
+              return (
+                <TouchableOpacity
+                  style={[
+                    s.versRow,
+                    color ? { backgroundColor: color + '30', borderRadius: R.sm } : undefined,
+                    seleccionado ? s.versRowSelected : undefined,
+                  ]}
+                  onPress={() => handlePress(item)}
+                  onLongPress={() => handleLongPress(item)}
+                  activeOpacity={0.85}
+                  delayLongPress={400}
+                  accessibilityLabel={`${item.libro} ${item.capitulo}:${item.versiculo}`}
+                >
+                  <ThemedText style={s.versNum}>{item.versiculo}</ThemedText>
+                  <ThemedText style={s.versTexto}>{item.texto}</ThemedText>
+                  <TouchableOpacity onPress={() => Share.share({ message: `${item.libro} ${item.capitulo}:${item.versiculo}\n${item.texto}` })} style={s.shareBtn}>
+                    <ThemedText style={s.shareIcon}>↗</ThemedText>
+                  </TouchableOpacity>
+                  <ThemedText style={[s.versFav, color ? { color } : undefined]}>{favs.has(item.id) ? "♥" : ""}</ThemedText>
                 </TouchableOpacity>
-                <ThemedText style={[s.versFav, color ? { color } : undefined]}>{favs.has(item.id) ? "♥" : ""}</ThemedText>
+              );
+            }}
+          />
+
+          {aviso ? (
+            <View style={s.avisoPill} pointerEvents="none">
+              <ThemedText style={s.avisoText}>✓ {aviso}</ThemedText>
+            </View>
+          ) : null}
+
+          {modoSeleccion ? (
+            <View style={s.selBar}>
+              <View style={s.selInfo}>
+                <ThemedText style={s.selCount}>
+                  {seleccionados.size} {seleccionados.size === 1 ? "versículo" : "versículos"}
+                </ThemedText>
+                <ThemedText style={s.selRef} numberOfLines={1}>
+                  {formatearReferencia(
+                    versiculos[0]?.libro ?? "",
+                    versiculos[0]?.capitulo ?? 0,
+                    agruparConsecutivos([...seleccionados]),
+                  )}
+                </ThemedText>
+              </View>
+              <TouchableOpacity
+                style={[s.selColorBtn, { backgroundColor: colorSeleccion }]}
+                onPress={() => setPickerOpen(true)}
+                accessibilityLabel="Color del favorito"
+              />
+              <TouchableOpacity style={s.selCancel} onPress={cancelarSeleccion}>
+                <ThemedText style={s.selCancelText}>Cancelar</ThemedText>
               </TouchableOpacity>
-            );
-          }}
-        />
+              <TouchableOpacity style={s.selSave} onPress={guardarSeleccion}>
+                <ThemedText style={s.selSaveText}>Guardar</ThemedText>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+        </>
       )}
 
-      <Modal visible={!!pickerVerse} transparent animationType="fade" onRequestClose={() => setPickerVerse(null)}>
-        <TouchableOpacity style={s.pickerOverlay} activeOpacity={1} onPress={() => setPickerVerse(null)}>
+      <Modal visible={pickerOpen} transparent animationType="fade" onRequestClose={() => setPickerOpen(false)}>
+        <TouchableOpacity style={s.pickerOverlay} activeOpacity={1} onPress={() => setPickerOpen(false)}>
           <View style={s.pickerModal} onStartShouldSetResponder={() => true}>
-            <ThemedText style={s.pickerTitle}>Resaltar versículo</ThemedText>
+            <ThemedText style={s.pickerTitle}>Color del favorito</ThemedText>
             <View style={s.pickerRow}>
               {['#E8C97A', '#4CAF50', '#7B3FAF', '#2196F3', '#E07070', '#FF9800'].map((c) => (
-                <TouchableOpacity key={c} style={[s.pickerSwatch, { backgroundColor: c }]} onPress={() => pickColor(c)} />
+                <TouchableOpacity
+                  key={c}
+                  style={[s.pickerSwatch, { backgroundColor: c }, colorSeleccion === c && s.pickerSwatchActive]}
+                  onPress={() => pickColor(c)}
+                />
               ))}
-              <TouchableOpacity style={s.pickerSwatch} onPress={() => setPickerVerse(null)}>
+              <TouchableOpacity style={s.pickerSwatch} onPress={() => setPickerOpen(false)}>
                 <ThemedText style={s.pickerCancel}>✕</ThemedText>
               </TouchableOpacity>
             </View>
@@ -436,6 +642,7 @@ const s = StyleSheet.create({
   deutNote: { color: C.muted, fontSize: 11, paddingHorizontal: S.md, marginBottom: S.xs },
 
   list: { padding: S.md },
+  listConBarra: { paddingBottom: 160 },
   capGrid: { padding: S.md },
   capCard: { flex: 1, margin: 5, backgroundColor: C.navyMid, borderRadius: R.md, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: C.goldDim, paddingVertical: 10, paddingHorizontal: 6, minHeight: 48 },
   capNum: { color: C.goldLight, fontSize: 15, fontWeight: "700" },
@@ -445,12 +652,45 @@ const s = StyleSheet.create({
   shareBtn: { paddingHorizontal: S.xs },
   shareIcon: { color: C.muted, fontSize: 16 },
   versFav: { color: C.error, fontSize: 16, minWidth: 20, textAlign: "center", paddingTop: 2 },
+  versRowSelected: {
+    backgroundColor: "rgba(201,168,76,0.18)",
+    borderRadius: R.sm,
+    borderLeftWidth: 3,
+    borderLeftColor: C.gold,
+    paddingLeft: S.sm,
+    marginLeft: -S.sm,
+  },
+
+  selBar: {
+    position: "absolute", left: S.md, right: S.md, bottom: 82,
+    flexDirection: "row", alignItems: "center", gap: S.sm,
+    backgroundColor: C.navyLight, borderRadius: R.xl,
+    borderWidth: 1, borderColor: C.gold, padding: S.md,
+    shadowColor: "#000", shadowOpacity: 0.35, shadowRadius: 12,
+    shadowOffset: { width: 0, height: 6 }, elevation: 8,
+  },
+  selInfo: { flex: 1 },
+  selCount: { color: C.text, fontSize: 14, fontWeight: "700" },
+  selRef: { color: C.muted, fontSize: 11, marginTop: 2 },
+  selColorBtn: { width: 32, height: 32, borderRadius: 16, borderWidth: 2, borderColor: C.text },
+  selCancel: { paddingHorizontal: S.xs, paddingVertical: S.sm },
+  selCancelText: { color: C.muted, fontSize: 12, fontWeight: "600" },
+  selSave: { backgroundColor: C.gold, borderRadius: R.lg, paddingHorizontal: S.md, paddingVertical: S.sm },
+  selSaveText: { color: C.navy, fontSize: 13, fontWeight: "800" },
+
+  avisoPill: {
+    position: "absolute", bottom: 150, alignSelf: "center",
+    backgroundColor: C.gold, borderRadius: R.xxl,
+    paddingHorizontal: S.lg, paddingVertical: S.sm,
+  },
+  avisoText: { color: C.navy, fontSize: 12, fontWeight: "700" },
 
   pickerOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', padding: S.xl },
   pickerModal: { backgroundColor: C.navyLight, borderRadius: R.xl, padding: S.xl },
   pickerTitle: { color: C.text, fontSize: 16, fontWeight: '700', marginBottom: S.lg, textAlign: 'center' },
   pickerRow: { flexDirection: 'row', gap: S.md, justifyContent: 'center', flexWrap: 'wrap' },
   pickerSwatch: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+  pickerSwatchActive: { borderWidth: 3, borderColor: C.text },
   pickerCancel: { color: C.muted, fontSize: 18 },
 
   resultRow: { paddingVertical: S.sm, paddingHorizontal: S.md, gap: S.xs },

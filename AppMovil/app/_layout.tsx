@@ -5,6 +5,7 @@ import { ActivityIndicator, StatusBar, View } from 'react-native';
 import { NavigationBar } from 'expo-navigation-bar';
 import { C } from '@/constants/theme';
 import { ensureDatabaseSchema } from '@/db/init';
+import { importarFavoritosSemilla } from '@/data/importar-favoritos';
 import { FontSizeProvider } from '@/contexts/font-size';
 import { initNotificationHandler, getPrefEvangelio, getPrefRachas, scheduleBibleNotifications, scheduleStreakNotification } from '@/data/notifications';
 
@@ -18,6 +19,17 @@ function DatabaseInit({ children }: { children: React.ReactNode }) {
     (async () => {
       try {
         await ensureDatabaseSchema(db);
+        try {
+          const reporte = await importarFavoritosSemilla(db);
+          if (reporte && __DEV__) {
+            console.log(
+              `[fav] importados ${reporte.insertados} · existentes ${reporte.existentes} · ` +
+                `omitidos ${reporte.omitidosLibro + reporte.omitidosVersiculos}`,
+            );
+          }
+        } catch (e: unknown) {
+          console.warn('[fav] importación falló:', e instanceof Error ? e.message : e);
+        }
         const [ev, ra] = await Promise.all([getPrefEvangelio(), getPrefRachas()]);
         if (ev) scheduleBibleNotifications(db).catch((e: unknown) => console.warn('[notif]', e));
         if (ra) scheduleStreakNotification().catch((e: unknown) => console.warn('[notif]', e));
