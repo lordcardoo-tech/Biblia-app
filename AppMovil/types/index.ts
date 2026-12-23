@@ -1,5 +1,7 @@
 // ─── Biblia ────────────────────────────────────────────────────────────────────
 
+import type { DiaCea } from "@/db/calendario-aea";
+
 export interface Book {
   libro: string;
   testamento: 'Antiguo' | 'Nuevo';
@@ -125,6 +127,27 @@ export interface MisalSearchResult {
   id: number;
   titulo: string;
   preview: string;
+}
+
+// ─── Lecturas resueltas (leccionario + calendario CEA) ────────────────────────
+
+export type SeccionLectura = 'L1' | 'SAL' | 'L2' | 'EV';
+
+export interface LecturasDelDia {
+  lectura: Lectura | null;
+  diaCea: DiaCea | null;
+  /** Secciones cuyo texto se armó desde la Biblia con la cita oficial. */
+  armadas: SeccionLectura[];
+  /** Secciones tomadas del leccionario oficial de la base. */
+  delLeccionario: SeccionLectura[];
+}
+
+export interface MisalBloque {
+  tipo: string;
+  etiqueta?: string;
+  cita?: string;
+  texto?: string;
+  rol?: string;
 }
 
 // ─── Búsqueda genérica ─────────────────────────────────────────────────────────

@@ -4,12 +4,38 @@ import { SQLiteProvider, useSQLiteContext } from 'expo-sqlite';
 import { ActivityIndicator, StatusBar, View } from 'react-native';
 import { NavigationBar } from 'expo-navigation-bar';
 import { C } from '@/constants/theme';
-import { ensureDatabaseSchema } from '@/db/init';
+import { asegurarContenidoActualizado, ensureDatabaseSchema } from '@/db/init';
 import { importarFavoritosSemilla } from '@/data/importar-favoritos';
 import { FontSizeProvider } from '@/contexts/font-size';
 import { initNotificationHandler, getPrefEvangelio, getPrefRachas, scheduleBibleNotifications, scheduleStreakNotification } from '@/data/notifications';
 
 initNotificationHandler();
+
+/**
+ * Borra la base copiada (si el contenido del asset es más nuevo) ANTES de que
+ * `SQLiteProvider` la abra y copie. Sin este gate, instalaciones con la base
+ * vieja seguirían viendo contenido viejo.
+ */
+function ContentGate({ children }: { children: React.ReactNode }) {
+  const [listo, setListo] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      await asegurarContenidoActualizado();
+      setListo(true);
+    })();
+  }, []);
+
+  if (!listo) {
+    return (
+      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
+        <ActivityIndicator size="large" color={C.gold} />
+      </View>
+    );
+  }
+
+  return <>{children}</>;
+}
 
 function DatabaseInit({ children }: { children: React.ReactNode }) {
   const db = useSQLiteContext();
@@ -57,8 +83,9 @@ export default function RootLayout() {
   }, []);
 
   return (
-    <Suspense fallback={<ActivityIndicator size="large" style={{ flex: 1 }} />}>
-      <StatusBar hidden />
+    <ContentGate>
+      <Suspense fallback={<ActivityIndicator size="large" style={{ flex: 1 }} />}>
+        <StatusBar hidden />
       <SQLiteProvider 
         databaseName="iglesia_digital.db" 
         assetSource={{ assetId: require('../assets/iglesia_digital.db') }}
@@ -85,6 +112,7 @@ export default function RootLayout() {
           </FontSizeProvider>
         </DatabaseInit>
       </SQLiteProvider>
-    </Suspense>
+      </Suspense>
+    </ContentGate>
   );
 }

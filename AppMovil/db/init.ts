@@ -1,5 +1,15 @@
 import { File, Paths } from "expo-file-system";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { type SQLiteDatabase } from "expo-sqlite";
+
+/**
+ * Versión del contenido que viaja en `assets/iglesia_digital.db`. Subir el número cada vez
+ * que se reemplace el asset: la próxima apertura borra la base copiada y recopie el nuevo
+ * contenido (los favoritos y las rachas viven en AsyncStorage, no en esta base).
+ */
+export const CONTENIDO_VERSION = 2;
+
+const CLAVE_CONTENIDO = "db_contenido_version";
 
 async function getVersion(db: SQLiteDatabase): Promise<number> {
   try {
@@ -276,6 +286,24 @@ export async function forceReCopy(): Promise<void> {
     if (extraFile.exists) {
       try { extraFile.delete(); } catch { /* ok */ }
     }
+  }
+}
+
+/**
+ * Si la base copiada en el dispositivo es de una versión de contenido anterior a
+ * `CONTENIDO_VERSION`, borra el archivo para que `SQLiteProvider` recopie el asset
+ * al montar. Correr SIEMPRE antes de montar el provider. En instalaciones nuevas
+ * (sin clave guardada) `forceReCopy` es no-op y solo se guarda la clave.
+ */
+export async function asegurarContenidoActualizado(): Promise<void> {
+  try {
+    const guardada = await AsyncStorage.getItem(CLAVE_CONTENIDO);
+    if (guardada !== null && Number(guardada) >= CONTENIDO_VERSION) return;
+    await forceReCopy();
+    await AsyncStorage.setItem(CLAVE_CONTENIDO, String(CONTENIDO_VERSION));
+    if (__DEV__) console.log(`[contenido] recopiado a versión ${CONTENIDO_VERSION}`);
+  } catch (e: unknown) {
+    console.warn("[contenido]", e instanceof Error ? e.message : e);
   }
 }
 

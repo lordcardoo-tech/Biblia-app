@@ -14,10 +14,19 @@ import { tabBarScrollY } from '@/utils/scroll-state';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { calcularRacha, obtenerStats } from '@/data/streaks';
 import { useSQLiteContext } from 'expo-sqlite';
-import { getLecturaDelDia, getMisalTemporadas, getMisalPropioPorSemana, getSeasonFromNearestLectura, getSantosDelDia } from '@/db/db';
+import {
+  getLecturasDelDia,
+  getMisalPropioDelDia,
+  getSantosDelDia,
+} from '@/db/db';
+import { colorLiturgicoDe, nombreDe } from '@/db/calendario-aea';
+import { COLOR_LITURGICO, diaLiturgico, ETIQUETA_TIEMPO, parsearFecha } from '@/utils/calendario-liturgico';
+import { hexDeColor } from '@/utils/liturgia-ui';
 import { fechaActualLarga, hoy } from '@/utils/date';
-import { detectSeason, parseWeekNumber, SEASON_EMOJI } from '@/utils/seasons';
+import { SEASON_EMOJI } from '@/utils/seasons';
+import type { DiaLiturgico } from '@/utils/calendario-liturgico';
 import type { Lectura, MisalPropioEntry, Santo } from '@/types';
+import type { DiaCea } from '@/db/calendario-aea';
 
 const handleScroll = (e: { nativeEvent: { contentOffset: { y: number } } }) => {
   tabBarScrollY.setValue(e.nativeEvent.contentOffset.y);
@@ -25,22 +34,6 @@ const handleScroll = (e: { nativeEvent: { contentOffset: { y: number } } }) => {
 
 const h = new Date().getHours();
 const saludo = h < 6 ? 'Bendecida noche' : h < 12 ? 'Bendecido día' : h < 20 ? 'Bendecida tarde' : 'Bendecida noche';
-
-const SEASON_COLOR: Record<string, string> = {
-  adviento: '#7B3FAF',
-  cuaresma: '#7B3FAF',
-  pascua: '#E8C97A',
-  navidad: '#E8C97A',
-  ordinario: '#4CAF50',
-};
-
-const SEASON_COLOR_NAME: Record<string, string> = {
-  adviento: 'Morado',
-  cuaresma: 'Morado',
-  pascua: 'Blanco',
-  navidad: 'Blanco',
-  ordinario: 'Verde',
-};
 
 export default function LiturgiaScreen() {
   const insets = useSafeAreaInsets();
@@ -50,56 +43,74 @@ export default function LiturgiaScreen() {
   const [rachaCoronilla, setRachaCoronilla] = useState(0);
   const [stats, setStats] = useState({ rosario_total: 0, coronilla_total: 0 });
   const [lectura, setLectura] = useState<Lectura | null>(null);
-  const [temporadas, setTemporadas] = useState<{ temporada: string; temporada_label: string; count: number }[]>([]);
+  const [cea, setCea] = useState<DiaCea | null>(null);
+  const [diaLit, setDiaLit] = useState<DiaLiturgico | null>(null);
   const [propio, setPropio] = useState<MisalPropioEntry | null>(null);
   const [santoDelDia, setSantoDelDia] = useState<Santo | null>(null);
 
   useEffect(() => {
     (async () => {
-      const [rr, rc, st, lec, temps] = await Promise.all([
+      const [rr, rc, st] = await Promise.all([
         calcularRacha("racha_rosario_ultima"),
         calcularRacha("racha_coronilla_ultima"),
         obtenerStats(),
-        getLecturaDelDia(db, hoy()),
-        getMisalTemporadas(db),
       ]);
       setRachaRosario(rr);
       setRachaCoronilla(rc);
       setStats({ rosario_total: st.rosario_total, coronilla_total: st.coronilla_total });
-      setLectura(lec);
-      setTemporadas(temps);
-      const now = new Date();
+
+      const hoyIso = hoy();
+
+      // El tiempo, la semana y el color salen del calendario por fecha, no del título
+      // scrapeado: así el Home nunca queda vacío si faltan las lecturas.
+      const f = parsearFecha(hoyIso);
+      setDiaLit(f ? diaLiturgico(f) : null);
+
       try {
+        const resuelta = await getLecturasDelDia(db, hoyIso);
+        setLectura(resuelta.lectura);
+        setCea(resuelta.diaCea);
+      } catch (e: unknown) {
+        console.warn('[lecturas]', e instanceof Error ? e.message : e);
+      }
+
+      try {
+        const now = new Date();
         const santos = await getSantosDelDia(db, now.getMonth() + 1, now.getDate());
         setSantoDelDia(santos[0] ?? null);
       } catch (e: unknown) { console.warn('[santo]', e instanceof Error ? e.message : e); }
 
-      if (lec?.titulo_misa) {
-        const season = detectSeason(lec.titulo_misa);
-        try {
-          if (season) {
-            const week = parseWeekNumber(lec.titulo_misa);
-            setPropio(await getMisalPropioPorSemana(db, season, week));
-          } else {
-            const fb = await getSeasonFromNearestLectura(db, hoy());
-            if (fb) setPropio(await getMisalPropioPorSemana(db, fb.season, fb.week));
-          }
-        } catch (e: unknown) { console.warn('[misa]', e instanceof Error ? e.message : e); }
-      }
+      // El formulario del día (Adviento, Cuaresma, Pascua, solemnidades del Señor o la
+      // semana del Tiempo durante el año); en las fiestas de los santos, null.
+      try {
+        setPropio(await getMisalPropioDelDia(db, hoyIso));
+      } catch (e: unknown) { console.warn('[misa]', e instanceof Error ? e.message : e); }
     })();
   }, [db]);
 
-  const misaTitle = lectura?.titulo_misa;
-  const season = misaTitle ? detectSeason(misaTitle) : null;
-  const seasonData = season ? temporadas.find((t) => t.temporada === season) : null;
+  const misaTitle =
+    (cea ? nombreDe(cea) : null) ??
+    (lectura?.titulo_misa?.trim() ? lectura.titulo_misa : null) ??
+    diaLit?.nombre ??
+    null;
+  const colorDia = cea ? colorLiturgicoDe(cea) ?? diaLit?.color ?? null : diaLit?.color ?? null;
 
-  const seasonInfo: SeasonInfo | null = season && seasonData ? {
-    season,
-    label: seasonData.temporada_label,
-    color: SEASON_COLOR[season] ?? C.gold,
-    emoji: SEASON_EMOJI[season] ?? '🌿',
-    colorName: SEASON_COLOR_NAME[season],
-  } : null;
+  const seasonInfo: SeasonInfo | null =
+    diaLit && colorDia
+      ? {
+          season: diaLit.tiempo,
+          label: ETIQUETA_TIEMPO[diaLit.tiempo],
+          color: hexDeColor(colorDia),
+          emoji: SEASON_EMOJI[diaLit.tiempo] ?? '🌿',
+          colorName: cea ? cea.color : COLOR_LITURGICO[diaLit.color].nombre,
+        }
+      : null;
+  const gospelRef =
+    lectura?.evangelio_ref ?? (cea?.lecturas ? `Evangelio: ${cea.lecturas.evangelio}` : null);
+
+  const propioLabel = propio
+    ? [propio.temporada_label, propio.dia].filter(Boolean).join(' — ')
+    : '';
 
   return (
     <View style={[sharedStyles.container, { paddingTop: insets.top + 20 }]}>
@@ -127,8 +138,11 @@ export default function LiturgiaScreen() {
           greeting={saludo}
           season={seasonInfo}
           gospelQuote={lectura?.evangelio ?? null}
-          gospelRef={lectura?.evangelio_ref ?? null}
+          gospelRef={gospelRef}
           onPress={() => router.push('/evangelio')}
+          lecturaDisponible={lectura !== null}
+          diaNombre={lectura ? null : misaTitle}
+          citaOficial={cea?.lecturas?.evangelio ?? null}
         />
 
         <View style={styles.streakRow}>
@@ -158,7 +172,7 @@ export default function LiturgiaScreen() {
         {propio ? (
           <View style={styles.propioSection}>
             <ThemedText style={styles.sectionLabel}>PROPIO DEL TIEMPO</ThemedText>
-            <ThemedText style={styles.propioDia}>{seasonData?.temporada_label ?? ''} — {propio.dia}</ThemedText>
+            {propioLabel ? <ThemedText style={styles.propioDia}>{propioLabel}</ThemedText> : null}
             {propio.antifona_entrada ? <PrayerCard label="Antífona de entrada" text={propio.antifona_entrada} /> : null}
             {propio.colecta ? <PrayerCard label="Oración colecta" text={propio.colecta} /> : null}
             {propio.oracion_ofrendas ? <PrayerCard label="Oración sobre las ofrendas" text={propio.oracion_ofrendas} /> : null}
