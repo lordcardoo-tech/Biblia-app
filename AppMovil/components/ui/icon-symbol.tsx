@@ -24,6 +24,8 @@ const MAPPING = {
   'questionmark.text.page.fill': 'school',
   'hands.sparkles': 'volunteer-activism',
   'calendar': 'calendar-month',
+  'gearshape': 'settings',
+  'check': 'check',
 } as IconMapping;
 
 /**
